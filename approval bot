@@ -1,0 +1,168 @@
+import logging
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.ext import (
+    Updater,
+    CommandHandler,
+    MessageHandler,
+    Filters,
+    CallbackQueryHandler,
+    CallbackContext,
+)
+import uuid # To generate unique request IDs
+
+# ---=== YOUR BOT CONFIGURATION (DEMO) ===---
+# !! IMPORTANT: Replace with your new, secure token !!
+BOT_TOKEN = "6959312581:AAHoASIUOq-ZMRxrUZJ0AWOMrxL_yYffMTw"
+ADMIN_ID = 1738360911
+CHANNEL_ID = -1002080426383
+# ---======================================---
+
+# Set up logging
+logging.basicConfig(
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s', level=logging.INFO
+)
+logger = logging.getLogger(__name__)
+
+# In-memory "database" to store pending submissions
+# Key: request_id (a unique string)
+# Value: A dictionary {'file_id': '...', 'caption': '...', 'from_user': '...'}
+PENDING_APPROVALS = {}
+
+
+def start(update: Update, context: CallbackContext) -> None:
+    """Send a message when the command /start is issued."""
+    user = update.effective_user
+    if user.id == ADMIN_ID:
+        update.message.reply_text(
+            f'Hello Admin! I am ready to receive file submissions and forward them to you for approval.'
+        )
+    else:
+        update.message.reply_text(
+            f'Hello {user.first_name}! You can send me a file (document). '
+            'If approved by the admin, it will be posted to our study channel.'
+        )
+
+
+def handle_document(update: Update, context: CallbackContext) -> None:
+    """Handles new file submissions from users."""
+    user = update.effective_user
+    message = update.message
+
+    # Ignore messages from the admin
+    if user.id == ADMIN_ID:
+        return
+
+    if message.document:
+        # 1. Get file details
+        file_id = message.document.file_id
+        caption = message.caption if message.caption else ""
+        from_user_info = f"{user.first_name} (ID: {user.id})"
+
+        # 2. Generate a unique ID for this request
+        request_id = str(uuid.uuid4())
+
+        # 3. Store the file info for later approval
+        PENDING_APPROVALS[request_id] = {
+            'file_id': file_id,
+            'caption': caption,
+            'from_user': from_user_info
+        }
+
+        logger.info(f"Received file from {from_user_info}. Request ID: {request_id}")
+
+        # 4. Forward the file to the admin
+        context.bot.forward_message(
+            chat_id=ADMIN_ID,
+            from_chat_id=user.id,
+            message_id=message.message_id
+        )
+
+        # 5. Send the approval buttons to the admin
+        keyboard = [
+            [
+                InlineKeyboardButton("✅ Approve", callback_data=f"approve:{request_id}"),
+                InlineKeyboardButton("❌ Decline", callback_data=f"decline:{request_id}"),
+            ]
+        ]
+        reply_markup = InlineKeyboardMarkup(keyboard)
+        context.bot.send_message(
+            chat_id=ADMIN_ID,
+            text=f"New submission from: {from_user_info}\n\nDo you want to post this file?",
+            reply_markup=reply_markup
+        )
+        
+        # 6. Notify the user
+        update.message.reply_text("Thank you! Your file has been sent to the admin for review.")
+
+    else:
+        update.message.reply_text("Please send me a file (document).")
+
+
+def button_callback(update: Update, context: CallbackContext) -> None:
+    """Parses the CallbackQuery and handles the admin's choice."""
+    query = update.callback_query
+    query.answer()  # Answer the callback query immediately
+
+    # Data will be in the format "action:request_id"
+    action, request_id = query.data.split(":", 1)
+
+    # 1. Find the submission in our pending list
+    submission = PENDING_APPROVALS.get(request_id)
+
+    if not submission:
+        query.edit_message_text(text="[Error] This request is old or was already handled.")
+        return
+
+    # 2. Handle the action
+    if action == "approve":
+        logger.info(f"Admin approved request {request_id}")
+        try:
+            # Post to the channel
+            context.bot.send_document(
+                chat_id=CHANNEL_ID,
+                document=submission['file_id'],
+                caption=submission['caption']
+            )
+            # Notify admin
+            query.edit_message_text(text=f"✅ Approved and posted to the channel.\n(From: {submission['from_user']})")
+        
+        except Exception as e:
+            logger.error(f"Failed to post to channel: {e}")
+            query.edit_message_text(text=f"⚠️ Error posting to channel. Does the bot have admin rights?\n\n{e}")
+
+    elif action == "decline":
+        logger.info(f"Admin declined request {request_id}")
+        query.edit_message_text(text=f"❌ Submission declined.\n(From: {submission['from_user']})")
+
+    # 3. Remove the processed request from the pending list
+    if request_id in PENDING_APPROVALS:
+        del PENDING_APPROVALS[request_id]
+
+
+def main() -> None:
+    """Start the bot."""
+    # Create the Updater and pass it your bot's token.
+    updater = Updater(BOT_TOKEN)
+
+    # Get the dispatcher to register handlers
+    dispatcher = updater.dispatcher
+
+    # on different commands - answer in Telegram
+    dispatcher.add_handler(CommandHandler("start", start))
+
+    # on non-command i.e message - handle the document
+    dispatcher.add_handler(MessageHandler(Filters.document & (~Filters.command), handle_document))
+
+    # on callback queries (button presses)
+    dispatcher.add_handler(CallbackQueryHandler(button_callback))
+
+    # Start the Bot
+    updater.start_polling()
+    logger.info("Bot started and is polling...")
+
+    # Run the bot until you press Ctrl-C
+    updater.idle()
+
+
+if __name__ == '__main__':
+    main()
